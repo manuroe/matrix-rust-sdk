@@ -568,6 +568,46 @@ async fn try_find_stored_receipts<T>(
     }
 }
 
+/// Stash the user's receipts found in the state store as pending receipts, if
+/// they differ from the latest active one. Return whether one was stashed.
+///
+/// A cache may have missed receipts received while it wasn't loaded. The event
+/// cache has no event ordering, so a stored receipt doesn't replace the latest
+/// active one directly: as a pending receipt, [`select_best_receipt`] promotes
+/// it only if its event comes after the latest active one in the linked chunk.
+///
+/// Does nothing if there's no latest active receipt: [`compute_unread_counts`]
+/// reloads one from the store in that case.
+pub(crate) async fn stash_stored_receipts<T>(
+    user_id: &UserId,
+    event_filter: &T,
+    read_receipts: &mut ReadReceipts,
+) -> bool
+where
+    T: EventFilter,
+{
+    let Some(latest_active) = read_receipts.latest_active.as_ref().map(|r| r.event_id.clone())
+    else {
+        return false;
+    };
+
+    let mut stashed = false;
+
+    for receipt_type in ALL_RECEIPT_TYPES {
+        if let Some((event_id, _receipt)) =
+            event_filter.stored_receipt_event_for_user(user_id, receipt_type).await
+            && event_id != latest_active
+            && !read_receipts.pending.iter().any(|pending| *pending == event_id)
+        {
+            trace!(%event_id, "Stashing a stored receipt as pending");
+            read_receipts.pending.push(event_id);
+            stashed = true;
+        }
+    }
+
+    stashed
+}
+
 /// Given a set of events coming from sync, for a _timeline_, update the
 /// [`ReadReceipts`]'s counts of unread messages, notifications and highlights'
 /// in place.

@@ -29,6 +29,7 @@ use std::{ops::Not, sync::Arc, time::Duration};
 use matrix_sdk::{
     MemoryStore as MemoryStateStore, assert_let_timeout,
     cross_process_lock::CrossProcessLockConfig,
+    event_cache::RoomEventCacheUpdate,
     linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
     sleep::sleep,
     store::StoreConfig,
@@ -37,7 +38,7 @@ use matrix_sdk::{
 use matrix_sdk_base::event_cache::store::{EventCacheStore, MemoryStore};
 use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use ruma::{
-    event_id,
+    EventId, event_id,
     events::{
         Mentions,
         receipt::{ReceiptThread, ReceiptType},
@@ -931,4 +932,145 @@ async fn test_compute_unread_counts_after_backfill_from_disk() {
 
     // … so the unread count is recalculated, and is now correct!
     assert_eq!(thread_event_cache.num_unread_messages().await.unwrap(), 3);
+}
+
+/// Run the two-client scenario of the restart tests below, and return the
+/// number of unread messages in the thread once it's loaded again.
+///
+/// 1. A first client loads the thread with 3 messages from Alice, and the own
+///    user's receipt on `first_receipt`.
+/// 2. After a restart (a second client with the same stores), the thread isn't
+///    loaded, and the own user's receipt moves to `second_receipt`: a sync with
+///    this receipt alone.
+/// 3. The thread is loaded again.
+async fn unread_after_receipt_while_thread_unloaded(
+    first_receipt: &EventId,
+    second_receipt: &EventId,
+) -> u64 {
+    let state_store = Arc::new(MemoryStateStore::new());
+    let event_cache_store = MemoryStore::new();
+    let server = MatrixMockServer::new().await;
+
+    let room_id = room_id!("!r");
+    let thread_id = event_id!("$t");
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
+
+    let build_client = || {
+        server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .state_store(state_store.clone())
+                    .event_cache_store(event_cache_store.clone()),
+                )
+            })
+            .build()
+    };
+
+    // 1. The thread is loaded, with a receipt on `first_receipt`.
+    {
+        let client = build_client().await;
+        let own_user_id = client.user_id().unwrap();
+        let event_cache = client.event_cache().unwrap();
+
+        server.sync_joined_room(&client, room_id).await;
+        let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+        let (_, mut thread_updates) = thread.subscribe().await.unwrap();
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_bulk(["$1", "$2", "$3"].map(|id| {
+                        f.text_msg(id)
+                            .in_thread(thread_id, thread_id)
+                            .event_id(<&EventId>::try_from(id).unwrap())
+                            .into_raw()
+                    }))
+                    .add_receipt(
+                        f.read_receipts()
+                            .add(
+                                first_receipt,
+                                own_user_id,
+                                ReceiptType::Read,
+                                ReceiptThread::Thread(thread_id.to_owned()),
+                            )
+                            .into_event(),
+                    ),
+            )
+            .await;
+
+        assert_let_timeout!(Ok(_) = thread_updates.recv());
+    }
+
+    // 2. After a restart, the receipt moves while the thread isn't loaded.
+    let client = build_client().await;
+    let own_user_id = client.user_id().unwrap();
+    let event_cache = client.event_cache().unwrap();
+
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (_, mut room_updates) = room_event_cache.subscribe().await.unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_receipt(
+                f.read_receipts()
+                    .add(
+                        second_receipt,
+                        own_user_id,
+                        ReceiptType::Read,
+                        ReceiptThread::Thread(thread_id.to_owned()),
+                    )
+                    .into_event(),
+            ),
+        )
+        .await;
+
+    // Room updates are handled in order: once this event is in, the receipt
+    // above has been fully handled.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("barrier").event_id(event_id!("$barrier"))),
+        )
+        .await;
+    loop {
+        assert_let_timeout!(Ok(update) = room_updates.recv());
+        if matches!(update, RoomEventCacheUpdate::UpdateTimelineEvents(_)) {
+            break;
+        }
+    }
+
+    // 3. The thread is loaded again.
+    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    thread.num_unread_messages().await.unwrap()
+}
+
+/// A thread loaded before a restart keeps its receipt in its stored
+/// `ThreadInfo`. If the own user's receipt moves while the thread isn't
+/// loaded, the thread must use the new receipt once loaded again, not the
+/// stale one.
+#[async_test]
+async fn test_newer_stored_receipt_replaces_stale_one_after_restart() {
+    // Read up to `$1`, then up to `$3`: nothing is unread.
+    assert_eq!(
+        unread_after_receipt_while_thread_unloaded(event_id!("$1"), event_id!("$3")).await,
+        0
+    );
+}
+
+/// Same as above, but the receipt received while the thread isn't loaded is
+/// older than the stored one: a receipt must never mark read events as unread.
+#[async_test]
+async fn test_older_stored_receipt_doesnt_move_receipt_backwards_after_restart() {
+    // Read up to `$3`, then a receipt on `$1` arrives: nothing is unread.
+    assert_eq!(
+        unread_after_receipt_while_thread_unloaded(event_id!("$3"), event_id!("$1")).await,
+        0
+    );
 }

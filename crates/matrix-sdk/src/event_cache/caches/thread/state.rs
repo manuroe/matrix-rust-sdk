@@ -54,6 +54,7 @@ use super::{
         event_linked_chunk::{EventLinkedChunk, sort_positions_descending},
         read_receipts::{
             MaybeReceiptEventContent, ThreadReadReceiptEventFilter, compute_unread_counts,
+            stash_stored_receipts,
         },
         subscriber::SubscribersHandle,
     },
@@ -188,7 +189,7 @@ impl ThreadEventCacheState {
             }
         };
 
-        Ok(ThreadEventCacheState {
+        let state = ThreadEventCacheState {
             room_id,
             thread_id,
             weak_room,
@@ -203,7 +204,49 @@ impl ThreadEventCacheState {
             linked_chunk_update_sender,
             waited_for_initial_prev_token: false,
             subscribers_handle: SubscribersHandle::default(),
-        })
+        };
+
+        state.reload_stored_own_receipts(&store_guard).await;
+
+        Ok(state)
+    }
+
+    /// Pick up the own user's receipt from the state store, in case it moved
+    /// while this thread wasn't loaded: the event cache doesn't load a thread
+    /// only to carry receipts. Recompute the unread counts if it did.
+    async fn reload_stored_own_receipts(&self, store: &EventCacheStoreLockGuard) {
+        let Some(room) = self.weak_room.get() else {
+            return;
+        };
+
+        let client = room.client();
+        let event_filter = ThreadReadReceiptEventFilter::new(self, client.state_store());
+        let mut read_receipts = self.thread_info.read().await.read_receipts.clone();
+
+        if !stash_stored_receipts(&self.own_user_id, &event_filter, &mut read_receipts).await {
+            return;
+        }
+
+        compute_unread_counts(
+            &self.own_user_id,
+            None,
+            &self.thread_linked_chunk,
+            &event_filter,
+            &mut read_receipts,
+            None,
+        )
+        .await;
+
+        let mut thread_info = self.thread_info.write().await;
+        ObservableWriteGuard::update(&mut thread_info, |thread_info| {
+            thread_info.read_receipts = read_receipts;
+        });
+
+        if let Err(error) =
+            store.update_thread_info(&self.room_id, &self.thread_id, &thread_info).await
+        {
+            error!(?self.room_id, ?self.thread_id, ?error, "Failed to update the `ThreadInfo`");
+        }
     }
 
     /// If storage is enabled, unload all the chunks, then reloads only the last
